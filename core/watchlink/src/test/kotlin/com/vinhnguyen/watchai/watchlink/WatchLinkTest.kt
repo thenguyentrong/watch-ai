@@ -169,4 +169,30 @@ class WatchLinkTest {
         assertThat(samples[79]).isEqualTo(0.toShort())
         assertThat(samples[80]).isEqualTo(1000.toShort())
     }
+
+    @Test
+    fun `adaptive playback jitter widens on underruns and high rtt, and decays after clean frames`() {
+        val jitter = PlaybackJitter(minFrames = 6, maxFrames = 12, stepUpFrames = 2, cleanFramesToDecay = 4, frameMs = 40L)
+        assertThat(jitter.targetFrames).isEqualTo(6)
+        assertThat(jitter.maxWaitMs).isEqualTo(320L)
+
+        // High RTT bumps target preemptively.
+        jitter.onRtt(400L)
+        assertThat(jitter.targetFrames).isEqualTo(8)
+
+        // Underruns widen up to maxFrames.
+        jitter.onUnderrun()
+        assertThat(jitter.targetFrames).isEqualTo(10)
+        jitter.onUnderrun()
+        assertThat(jitter.targetFrames).isEqualTo(12)
+        jitter.onUnderrun()
+        assertThat(jitter.targetFrames).isEqualTo(12)
+
+        // Sustained clean playback steps target back down toward minFrames.
+        repeat(4) { jitter.onCleanFrame() }
+        assertThat(jitter.targetFrames).isEqualTo(11)
+
+        jitter.reset()
+        assertThat(jitter.targetFrames).isEqualTo(6)
+    }
 }

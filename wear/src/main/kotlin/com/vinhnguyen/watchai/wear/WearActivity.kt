@@ -205,7 +205,8 @@ private fun WatchScreen(
                 act = shownAct,
                 reaction = state.reaction,
                 reactionId = state.reactionId,
-                level = if (ambient) 0f else state.level,
+                level = 0f,
+                levelProvider = { if (ambient) 0f else vm.link.liveLevel },
                 paper = Color.Black,
                 ambient = ambient,
                 // Every frame costs the watch's small cores: 10 a second, 15 while Buddy talks (the mouth), 24 while a reaction plays.

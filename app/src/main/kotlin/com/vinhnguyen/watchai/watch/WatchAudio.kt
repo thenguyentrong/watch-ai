@@ -376,8 +376,9 @@ class WatchAudio(
         }
         val phaseChanged = phase != lastPhase
         if (!phaseChanged) {
-            // While the watch is the mic it measures listening loudness locally; skip redundant Bluetooth traffic.
+            // Skip redundant level-only Bluetooth packets whenever the watch already measures level locally.
             if (phase == VoicePhase.LISTENING && micOnDevice) return
+            if (phase == VoicePhase.SPEAKING && !answerOnPhone) return
             if (phase == VoicePhase.THINKING) return
             val now = SystemClock.elapsedRealtime()
             if (now - lastStatusAt < STATUS_EVERY_MS) return
@@ -390,9 +391,9 @@ class WatchAudio(
     private companion object {
         const val OUTBOX_FRAMES = 40 // 1.6 s of 40 ms audio frames
         const val SEND_BATCH_FRAMES = 3 // 120 ms (~980 bytes) per Bluetooth flush
-        const val SEND_BATCH_MS = 95L
-        const val LOCAL_LEAD_MS = 300L
-        const val LOCAL_TAIL_MS = 300L
+        const val SEND_BATCH_MS = 110L
+        const val LOCAL_LEAD_MS = 350L
+        const val LOCAL_TAIL_MS = 350L
         const val STATUS_EVERY_MS = 250L
         const val REPORT_MS = 2_000L
         const val ANSWER_SILENCE = 0.002f
@@ -405,11 +406,11 @@ class WatchAudio(
         const val EARLY_MAX_S = 10
 
         /** Pre-buffer for watch mic bursts so Bluetooth jitter doesn't punch silence holes into speech. */
-        const val MIC_PREBUFFER_SAMPLES = WatchLink.FRAME_SAMPLES * 4 // 160 ms
-        const val MIC_HOLD_MS = 160L
+        const val MIC_PREBUFFER_SAMPLES = WatchLink.FRAME_SAMPLES * 6 // 240 ms
+        const val MIC_HOLD_MS = 240L
 
         /** After the early burst, keep latency bounded while leaving headroom for batches and jitter. */
-        const val LIVE_MAX_SAMPLES = WatchLink.SAMPLE_RATE * 640 / 1_000
+        const val LIVE_MAX_SAMPLES = WatchLink.SAMPLE_RATE * 800 / 1_000
 
         /** How long a call waits for the early burst before it's plain live audio. */
         const val CATCH_UP_WAIT_MS = 2_500L

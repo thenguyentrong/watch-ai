@@ -131,4 +131,18 @@ class BargeInTest {
         // Real user speech louder than the echo still mutes promptly.
         assertThat(b.feed(4_000, 4_300, user = 0.4)).containsExactly(4_200L to Action.MUTE)
     }
+
+    @Test
+    fun `an uncommitted false alarm raises the echo estimate so loud syllables do not loop mute`() {
+        val b = BargeIn()
+        // Initial answer is quiet during learnMs, so echo starts at 0.
+        assertThat(b.feed(0, 1_000, user = 0.0)).isEmpty()
+        // A louder 300 ms echo burst triggers mute at 1200, then speaker flushes -> silence -> unmutes at 2300.
+        assertThat(b.feed(1_000, 1_300, user = 0.09)).containsExactly(1_200L to Action.MUTE)
+        assertThat(b.feed(1_300, 2_400, user = 0.0)).containsExactly(2_300L to Action.UNMUTE)
+        // Echo estimate nudged up (0.045 -> talk threshold 0.1125): the same 0.09 speaker leak no longer false-mutes.
+        assertThat(b.feed(2_400, 4_000, user = 0.09)).isEmpty()
+        // A real user speaking over it still mutes promptly.
+        assertThat(b.feed(4_000, 4_300, user = 0.3)).containsExactly(4_200L to Action.MUTE)
+    }
 }

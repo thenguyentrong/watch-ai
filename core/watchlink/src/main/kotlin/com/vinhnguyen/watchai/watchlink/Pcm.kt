@@ -297,3 +297,62 @@ public class JitterBuffer(
         const val FADE_SAMPLES = 48 // 3 ms at 16 kHz
     }
 }
+
+/**
+ * Adaptive pre-buffer target for bursty Bluetooth playback: starts at [minFrames] (240 ms),
+ * widens by [stepUpFrames] on mid-stream stalls/underruns or high link RTT up to [maxFrames]
+ * (480 ms), and decays slowly back toward [minFrames] after sustained clean playback.
+ */
+public class PlaybackJitter(
+    private val minFrames: Int = 6,
+    private val maxFrames: Int = 12,
+    private val stepUpFrames: Int = 2,
+    private val cleanFramesToDecay: Int = 250,
+    private val frameMs: Long = 40L,
+) {
+    private var target = minFrames
+    private var cleanStreak = 0
+
+    /** Current pre-buffer target in 40 ms frames. */
+    public val targetFrames: Int
+        @Synchronized get() = target
+
+    /** Maximum wait before releasing a short utterance smaller than [targetFrames]. */
+    public val maxWaitMs: Long
+        @Synchronized get() = target * frameMs + frameMs * 2
+
+    @Synchronized
+    public fun onUnderrun() {
+        cleanStreak = 0
+        target = minOf(maxFrames, target + stepUpFrames)
+    }
+
+    @Synchronized
+    public fun onRtt(rttMs: Long) {
+        val wanted =
+            when {
+                rttMs >= 500L -> minOf(maxFrames, minFrames + 4)
+                rttMs >= 350L -> minOf(maxFrames, minFrames + 2)
+                else -> return
+            }
+        if (wanted > target) {
+            target = wanted
+            cleanStreak = 0
+        }
+    }
+
+    @Synchronized
+    public fun onCleanFrame() {
+        if (target <= minFrames) return
+        if (++cleanStreak >= cleanFramesToDecay) {
+            cleanStreak = 0
+            target--
+        }
+    }
+
+    @Synchronized
+    public fun reset() {
+        target = minFrames
+        cleanStreak = 0
+    }
+}
