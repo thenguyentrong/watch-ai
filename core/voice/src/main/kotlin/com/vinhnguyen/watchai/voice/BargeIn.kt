@@ -47,6 +47,7 @@ class BargeIn(
     private var talkSince: Long? = null
     private var quietSince: Long? = null
     private var mutedSince = 0L
+    private var mutePeak = 0.0
     private var gaveUp = false
     private var belowSince: Long? = null
     private var loudSamples = 0
@@ -123,6 +124,7 @@ class BargeIn(
         if (nowMs - since < talkMs || loudSamples < MIN_LOUD_SAMPLES) return null
         muted = true
         mutedSince = nowMs
+        mutePeak = userLevel
         lastMuteAfterMs = nowMs - since
         spokeMs = lastMuteAfterMs
         committed = false
@@ -136,6 +138,7 @@ class BargeIn(
         userLevel: Double,
         step: Long,
     ): Action? {
+        mutePeak = maxOf(mutePeak, userLevel)
         if (committed) return if (nowMs - mutedSince >= committedMaxMs) unmute() else null
         if (nowMs - mutedSince >= maxMuteMs) {
             // Still "talking" after this long with the answer going on: most likely leak, not the user.
@@ -155,19 +158,28 @@ class BargeIn(
             return null
         }
         val since = quietSince ?: nowMs.also { quietSince = it }
-        return if (nowMs - since >= releaseMs) unmute() else null
+        return if (nowMs - since >= releaseMs) {
+            // Uncommitted mute that went quiet (e.g. speaker echo that stopped once flushed): nudge
+            // the echo estimate up so loud later syllables don't trigger repeated mute/flush loops.
+            echo = maxOf(echo, mutePeak * FALSE_ALARM_ECHO_RATIO)
+            unmute()
+        } else {
+            null
+        }
     }
 
     private fun unmute(): Action {
         muted = false
         committed = false
         quietSince = null
+        mutePeak = 0.0
         return Action.UNMUTE
     }
 
     private companion object {
         const val ECHO_DECAY = 0.8
         const val ECHO_MARGIN = 2.5
+        const val FALSE_ALARM_ECHO_RATIO = 0.5
         const val MAX_TALK_LEVEL = 0.3
         const val HOLD_RATIO = 0.5
         const val MIN_LOUD_SAMPLES = 2

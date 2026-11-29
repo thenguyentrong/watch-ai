@@ -6,12 +6,15 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.VibratorManager
@@ -32,11 +35,14 @@ import com.vinhnguyen.watchai.watchlink.LinkStats
 import com.vinhnguyen.watchai.watchlink.Outbox
 import com.vinhnguyen.watchai.watchlink.Pcm
 import com.vinhnguyen.watchai.watchlink.PcmQueue
+import com.vinhnguyen.watchai.watchlink.PlaybackJitter
 import com.vinhnguyen.watchai.watchlink.SilenceGate
 import com.vinhnguyen.watchai.watchlink.WatchLink
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -55,6 +61,8 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlin.random.Random
 
 /**
@@ -85,6 +93,7 @@ class PhoneVoiceLink private constructor(
     private val appContext = context.applicationContext
     private val channels = Wearable.getChannelClient(appContext)
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
+    private val powerManager = appContext.getSystemService(PowerManager::class.java)
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
@@ -95,8 +104,11 @@ class PhoneVoiceLink private constructor(
     private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var channel: ChannelClient.Channel? = null
     private var output: DataOutputStream? = null
-    private val playback = PcmQueue(WatchLink.SAMPLE_RATE * 2)
+    private val playback = PcmQueue(WatchLink.SAMPLE_RATE * 3)
+    private val jitter = PlaybackJitter()
     private var previousMode = AudioManager.MODE_NORMAL
+    private var audioFocus: AudioFocusRequest? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile private var flushRequested = false
     private val stats = LinkStats()
@@ -105,6 +117,11 @@ class PhoneVoiceLink private constructor(
     private val outbox = Outbox(maxAudio = OUTBOX_FRAMES)
 
     @Volatile private var micLevel = 0f
+
+    /** Live loudness 0..1 read directly by the face renderer without triggering Compose recomposition. */
+    @Volatile
+    var liveLevel: Float = 0f
+        private set
 
     /** The phone picked up (sent its first frame). Until then the mic only fills [early]. */
     @Volatile private var answered = false
@@ -149,6 +166,12 @@ class PhoneVoiceLink private constructor(
             speakerOn = null
             micOn = null
             phoneHungUp = false
+            flushRequested = false
+            playback.clear()
+            jitter.reset()
+            liveLevel = 0f
+            outbox.clearAudio()
+            acquireWakeLock()
             _state.value = State(Phase.CONNECTING, detail = "Calling your phone…")
             Log.i(TAG, "calling the phone")
             CallService.talk(appContext)
@@ -167,7 +190,10 @@ class PhoneVoiceLink private constructor(
             channel = null
             output = null
             s.coroutineContext[Job]?.cancelAndJoin()
+            playback.clear()
+            liveLevel = 0f
             restoreAudio()
+            releaseWakeLock()
             Log.i(TAG, "call ended")
             CallService.talked()
             if (answered) buzz(VibrationEffect.EFFECT_DOUBLE_CLICK)
@@ -205,7 +231,7 @@ class PhoneVoiceLink private constructor(
             s.launch { speak() }
             s.launch { send(out) }
             s.launch { ping() }
-            receive(input)
+            runOnDedicatedThread("watch-receive", Process.THREAD_PRIORITY_DISPLAY) { receive(input) }
             // The phone closed the channel: back to the idle face if it said goodbye, else the link broke.
             if (scope != null) {
                 val ended = phoneHungUp
@@ -247,8 +273,8 @@ class PhoneVoiceLink private constructor(
                 }
 
                 Frame.Flush -> {
-                    playback.clear()
                     flushRequested = true
+                    playback.clear()
                 }
 
                 is Frame.Message -> {
@@ -268,16 +294,22 @@ class PhoneVoiceLink private constructor(
                     chimed = true
                     if (speakerOn == true) playback.offer(Chime.pcm(WatchLink.SAMPLE_RATE))
                 }
-                // Listening: show the user's own loudness, measured here with no delay (unless earbuds are the mic).
-                val level = if (phase == Phase.LISTENING && micOn != false) micLevel else control.level ?: 0f
-                _state.update { it.copy(phase = phase, level = level, detail = null) }
+                // Update live mouth/listen level without recomposing the screen on every tick.
+                when (phase) {
+                    Phase.LISTENING -> liveLevel = if (micOn != false) micLevel else control.level ?: 0f
+                    Phase.SPEAKING -> if (speakerOn == false) liveLevel = control.level ?: 0f
+                    else -> liveLevel = 0f
+                }
+                if (_state.value.phase != phase || _state.value.detail != null) {
+                    _state.update { it.copy(phase = phase, detail = null) }
+                }
             }
 
             "pong" ->
                 control.at?.let { at ->
                     val rtt = SystemClock.elapsedRealtime() - at
+                    jitter.onRtt(rtt)
                     Log.i(TAG, "link round trip $rtt ms")
-                    _state.update { it.copy(roundTripMs = rtt) }
                 }
 
             "bye" -> phoneHungUp = true
@@ -317,7 +349,7 @@ class PhoneVoiceLink private constructor(
 
     /** Records echo-cancelled 40 ms frames for the phone until the phone switches the mic off. */
     @SuppressLint("MissingPermission") // checked in start()
-    private suspend fun record() = withContext(Dispatchers.IO) {
+    private suspend fun record() = runOnDedicatedThread("watch-record", Process.THREAD_PRIORITY_URGENT_AUDIO) { running ->
         val minBuffer = AudioRecord.getMinBufferSize(WatchLink.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val record =
             AudioRecord(
@@ -325,7 +357,7 @@ class PhoneVoiceLink private constructor(
                 WatchLink.SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuffer, WatchLink.FRAME_BYTES * 4),
+                maxOf(minBuffer * 2, WatchLink.FRAME_BYTES * 8),
             )
         val aec = if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true } else null
         // ADPCM keeps the Bluetooth link light; silence isn't sent (the phone feeds silence itself).
@@ -333,11 +365,10 @@ class PhoneVoiceLink private constructor(
         val gate = SilenceGate(threshold = MIC_SILENCE, hangoverFrames = MIC_HANGOVER)
         var previous: ShortArray? = null
         val frame = ShortArray(WatchLink.FRAME_SAMPLES)
-        var lastLevelAt = 0L
         try {
             record.startRecording()
             Log.i(TAG, "mic open, audio mode ${audioManager.mode}")
-            while (isActive && micOn != false) {
+            while (running() && micOn != false) {
                 val readStart = SystemClock.elapsedRealtime()
                 val n = record.read(frame, 0, frame.size)
                 stats.add("reads")
@@ -346,22 +377,16 @@ class PhoneVoiceLink private constructor(
                 if (n <= 0) continue
                 micLevel = Pcm.level(frame, n)
                 stats.max("micPeak", (micLevel * 10_000).toLong())
-                // The face follows the voice at 10 updates a second; more only costs the watch CPU.
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastLevelAt >= LEVEL_EVERY_MS && _state.value.phase == Phase.LISTENING) {
-                    lastLevelAt = now
-                    _state.update { it.copy(level = micLevel) }
-                }
+                if (_state.value.phase == Phase.LISTENING) liveLevel = micLevel
                 if (!answered) {
                     early.add(frame.copyOf(n), micLevel)
                     continue
                 }
                 if (!earlySent) sendEarly(encoder)
                 val pcm = frame.copyOf(n)
-                val wasOpen = previous == null
                 if (gate.shouldSend(micLevel)) {
                     // The frame before speech starts too, so soft first sounds aren't clipped.
-                    if (!wasOpen) previous?.let { outbox.offer(Frame.Adpcm(encoder.encode(it))) }
+                    previous?.let { outbox.offer(Frame.Adpcm(encoder.encode(it))) }
                     outbox.offer(Frame.Adpcm(encoder.encode(pcm)))
                     stats.add("outAdpcm")
                     previous = null
@@ -377,6 +402,7 @@ class PhoneVoiceLink private constructor(
             aec?.release()
             record.release()
             micLevel = 0f
+            if (_state.value.phase == Phase.LISTENING) liveLevel = 0f
         }
     }
 
@@ -389,73 +415,236 @@ class PhoneVoiceLink private constructor(
         Log.i(TAG, "sent ${frames.size * FRAME_MS} ms said before the phone picked up")
     }
 
-    /** Plays the answer as it arrives; a flush drops what is queued the moment the user interrupts. */
-    private suspend fun speak() = withContext(Dispatchers.IO) {
+    /**
+     * Plays the answer with an adaptive jitter pre-buffer ([PlaybackJitter]) and exact hardware
+     * playback-head tracking: pre-fills the paused AudioTrack before play(), never injects raw
+     * silence mid-sentence, drains hardware audio cleanly before pausing, and widens the cushion
+     * automatically if Bluetooth stalls. A flush drops what is queued the moment the user interrupts.
+     */
+    private suspend fun speak() = runOnDedicatedThread("watch-speak", Process.THREAD_PRIORITY_URGENT_AUDIO) { running ->
         var track: AudioTrack? = null
+        var playingAudio = false
+        var bufferingSinceMs = -1L
+        var pausedAtMs = -1L
+        var writtenFrames = 0L
+        var headBase = 0L
+        var lastHead = 0L
+        var headChangedAtMs = 0L
+        var lastUnderruns = 0
         try {
-            while (isActive) {
+            while (running()) {
                 // Earbuds on the phone play the answer: no speaker, no call audio mode on the watch.
                 when (speakerOn) {
                     true ->
                         if (track == null) {
                             useWatchSpeaker()
-                            track = newTrack().also { it.play() }
+                            track = newTrack()
+                            playingAudio = false
+                            bufferingSinceMs = -1L
+                            pausedAtMs = -1L
+                            writtenFrames = 0L
+                            lastUnderruns = 0
                         }
 
                     false ->
                         track?.let {
-                            runCatching { it.stop() }
+                            runCatching {
+                                it.pause()
+                                it.flush()
+                                it.stop()
+                            }
                             it.release()
                             track = null
+                            playingAudio = false
+                            bufferingSinceMs = -1L
+                            pausedAtMs = -1L
+                            writtenFrames = 0L
                             playback.clear()
                             restoreAudio()
                         }
 
                     null -> Unit
                 }
-                val playing = track
-                if (playing == null) {
-                    delay(100)
+                val activeTrack = track
+                if (activeTrack == null) {
+                    Thread.sleep(50)
                     continue
                 }
                 if (flushRequested) {
                     flushRequested = false
-                    playing.pause()
-                    playing.flush()
-                    playing.play()
+                    if (playingAudio) {
+                        runCatching {
+                            activeTrack.pause()
+                            activeTrack.flush()
+                        }
+                        playingAudio = false
+                    } else {
+                        runCatching { activeTrack.flush() }
+                    }
+                    bufferingSinceMs = -1L
+                    pausedAtMs = -1L
+                    writtenFrames = 0L
+                    liveLevel = 0f
+                    continue
                 }
-                // Sleeps until audio arrives (no polling: this runs for the whole conversation).
-                if (playback.awaitAtLeast(WatchLink.FRAME_SAMPLES, timeoutMs = 50)) {
-                    val chunk = playback.take(WatchLink.FRAME_SAMPLES)
-                    playing.write(chunk, 0, chunk.size)
+                // Cap extreme backlog after a severe Bluetooth stall so latency stays bounded.
+                if (playback.available > PLAY_MAX_QUEUE_SAMPLES) {
+                    val keep = maxOf(jitter.targetFrames * WatchLink.FRAME_SAMPLES + WatchLink.FRAME_SAMPLES * 4, PLAY_TRIM_MIN_SAMPLES)
+                    playback.trimTo(keep)
+                    stats.add("playTrim")
+                }
+                if (!playingAudio) {
+                    if (playback.available == 0) {
+                        bufferingSinceMs = -1L
+                        playback.awaitAny(timeoutMs = 50)
+                        continue
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (bufferingSinceMs < 0L) {
+                        bufferingSinceMs = now
+                        // Audio resuming immediately after a drain indicates a mid-utterance Bluetooth stall.
+                        if (pausedAtMs > 0L && now - pausedAtMs <= MID_UTTERANCE_STALL_MS) {
+                            jitter.onUnderrun()
+                            stats.add("stalls")
+                        }
+                        pausedAtMs = -1L
+                    }
+                    val targetSamples = jitter.targetFrames * WatchLink.FRAME_SAMPLES
+                    val maxWaitMs = jitter.maxWaitMs
+                    val ready = playback.available >= targetSamples || now - bufferingSinceMs >= maxWaitMs
+                    if (!ready) {
+                        val left = (maxWaitMs - (now - bufferingSinceMs)).coerceIn(1L, 30L)
+                        playback.awaitAtLeast(targetSamples, timeoutMs = left)
+                        continue
+                    }
+                    // Pre-fill the paused AudioTrack before play() so hardware playback starts with a full cushion.
+                    val maxPrime = minOf(jitter.targetFrames, maxOf(1, activeTrack.bufferSizeInFrames / WatchLink.FRAME_SAMPLES - 1))
+                    var primedFrames = 0
+                    var firstChunk = true
+                    var lastPrimedLevel = 0f
+                    while (running() && !flushRequested && primedFrames < maxPrime && playback.available > 0) {
+                        val chunk = takePaddedFrame()
+                        if (firstChunk) {
+                            Pcm.fadeIn(chunk, FADE_SAMPLES)
+                            firstChunk = false
+                        }
+                        activeTrack.write(chunk, 0, chunk.size)
+                        lastPrimedLevel = Pcm.level(chunk)
+                        primedFrames++
+                    }
+                    if (!flushRequested && primedFrames > 0) {
+                        headBase = activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                        lastHead = headBase
+                        headChangedAtMs = SystemClock.elapsedRealtime()
+                        writtenFrames = primedFrames.toLong() * WatchLink.FRAME_SAMPLES
+                        lastUnderruns = activeTrack.underrunCount
+                        activeTrack.play()
+                        playingAudio = true
+                        bufferingSinceMs = -1L
+                        if (_state.value.phase == Phase.SPEAKING) liveLevel = lastPrimedLevel
+                    }
+                } else {
+                    if (playback.available >= WatchLink.FRAME_SAMPLES) {
+                        val chunk = playback.take(WatchLink.FRAME_SAMPLES)
+                        activeTrack.write(chunk, 0, chunk.size)
+                        writtenFrames += chunk.size
+                        if (_state.value.phase == Phase.SPEAKING) liveLevel = Pcm.level(chunk)
+                        val head = activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                        if (head < headBase) headBase = head
+                        if (head != lastHead) {
+                            lastHead = head
+                            headChangedAtMs = SystemClock.elapsedRealtime()
+                        }
+                        val underruns = activeTrack.underrunCount
+                        if (underruns > lastUnderruns) {
+                            stats.add("underruns", (underruns - lastUnderruns).toLong())
+                            lastUnderruns = underruns
+                            jitter.onUnderrun()
+                        } else {
+                            jitter.onCleanFrame()
+                        }
+                        continue
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    val head = activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    // Some AudioHALs reset playbackHeadPosition to 0 on play() rather than flush().
+                    if (head < headBase) headBase = head
+                    if (head != lastHead) {
+                        lastHead = head
+                        headChangedAtMs = now
+                    }
+                    val played = (head - headBase).coerceAtLeast(0L)
+                    val unplayed = (writtenFrames - played).coerceAtLeast(0L)
+                    val underruns = activeTrack.underrunCount
+                    val hadUnderrun = underruns > lastUnderruns
+                    // Allow extra startup grace before the DSP begins advancing playbackHeadPosition.
+                    val idleLimitMs = if (played == 0L) HEAD_START_GRACE_MS else HEAD_IDLE_MS
+                    val headIdle = now - headChangedAtMs >= idleLimitMs
+                    // Drain any partial leftover tail (e.g. Chime.pcm) right before hardware runs dry.
+                    if (playback.available > 0 && (hadUnderrun || unplayed <= WatchLink.FRAME_SAMPLES || headIdle)) {
+                        val tail = takePaddedFrame()
+                        activeTrack.write(tail, 0, tail.size)
+                        writtenFrames += tail.size
+                        headChangedAtMs = now
+                        continue
+                    }
+                    // Hardware AudioTrack is still playing its buffered cushion: wait for the next batch without pausing.
+                    if (!hadUnderrun && unplayed > 0L && !headIdle) {
+                        playback.awaitAtLeast(WatchLink.FRAME_SAMPLES, timeoutMs = 20)
+                        continue
+                    }
+                    if (hadUnderrun) {
+                        stats.add("underruns", (underruns - lastUnderruns).toLong())
+                        lastUnderruns = underruns
+                        jitter.onUnderrun()
+                    }
+                    runCatching {
+                        activeTrack.pause()
+                        activeTrack.flush()
+                    }
+                    playingAudio = false
+                    writtenFrames = 0L
+                    pausedAtMs = now
+                    if (_state.value.phase == Phase.SPEAKING) liveLevel = 0f
                 }
             }
+        } catch (_: InterruptedException) {
+            // Stopped cleanly.
         } finally {
+            liveLevel = 0f
             track?.let {
-                runCatching { it.stop() }
+                runCatching {
+                    it.pause()
+                    it.flush()
+                    it.stop()
+                }
                 it.release()
             }
         }
+    }
+
+    private fun takePaddedFrame(): ShortArray {
+        if (playback.available >= WatchLink.FRAME_SAMPLES) return playback.take(WatchLink.FRAME_SAMPLES)
+        val tail = playback.takeUpTo(WatchLink.FRAME_SAMPLES)
+        val padded = ShortArray(WatchLink.FRAME_SAMPLES)
+        tail.copyInto(padded)
+        Pcm.fadeOut(padded, tail.size, FADE_SAMPLES)
+        return padded
     }
 
     private fun newTrack(): AudioTrack {
         val minBuffer = AudioTrack.getMinBufferSize(WatchLink.SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         return AudioTrack
             .Builder()
-            .setAudioAttributes(
-                AudioAttributes
-                    .Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            ).setAudioFormat(
+            .setAudioAttributes(VOICE_ATTRIBUTES)
+            .setAudioFormat(
                 AudioFormat
                     .Builder()
                     .setSampleRate(WatchLink.SAMPLE_RATE)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .build(),
-            ).setBufferSizeInBytes(maxOf(minBuffer, WatchLink.FRAME_BYTES * 4))
+            ).setBufferSizeInBytes(maxOf(minBuffer * 2, WatchLink.FRAME_BYTES * 16))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
     }
@@ -469,33 +658,72 @@ class PhoneVoiceLink private constructor(
         }
     }
 
-    /** Sends whatever is waiting in one write, so a slow Bluetooth flush never holds up the mic. */
-    private suspend fun send(out: DataOutputStream) = withContext(Dispatchers.IO) {
+    /** Sends waiting frames in coalesced batches, so Bluetooth isn't hammered with per-frame flushes. */
+    private suspend fun send(out: DataOutputStream) = runOnDedicatedThread("watch-send", Process.THREAD_PRIORITY_DISPLAY) { running ->
         try {
-            while (isActive) {
-                val frames = outbox.takeAll(100)
+            while (running()) {
+                val frames = outbox.takeBatch(timeoutMs = 150, batchWindowMs = SEND_BATCH_MS, minAudioFrames = SEND_BATCH_FRAMES)
                 if (frames.isEmpty()) continue
                 val started = SystemClock.elapsedRealtime()
                 FrameCodec.writeAll(out, frames)
                 stats.add("writes")
                 stats.max("writeMaxMs", SystemClock.elapsedRealtime() - started)
             }
-        } catch (e: IOException) {
+        } catch (_: IOException) {
             // The phone hung up mid-write (e.g. after a quiet spell); receive() ends the conversation.
+        } catch (_: InterruptedException) {
+            // Stopped cleanly.
         }
     }
 
-    /** Measures the watch-phone round trip every 2 s (shown small on the face). */
+    /** Runs [block] on a dedicated thread at [priority], cancelling cleanly when the coroutine cancels. */
+    private suspend fun runOnDedicatedThread(
+        name: String,
+        priority: Int,
+        block: (isRunning: () -> Boolean) -> Unit,
+    ) {
+        val running = AtomicBoolean(true)
+        val done = CompletableDeferred<Unit>()
+        val worker =
+            thread(name = name, isDaemon = true) {
+                runCatching { Process.setThreadPriority(priority) }
+                try {
+                    block { running.get() }
+                    done.complete(Unit)
+                } catch (e: Throwable) {
+                    done.completeExceptionally(e)
+                }
+            }
+        try {
+            done.await()
+        } finally {
+            running.set(false)
+            worker.interrupt()
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { worker.join(THREAD_JOIN_MS) }
+            }
+        }
+    }
+
+    /** Measures the watch-phone round trip every 5 s and logs link stats. */
     private suspend fun ping() {
         while (!answered) delay(50)
         while (true) {
             outbox.offer(Frame.Message(Control("ping", at = SystemClock.elapsedRealtime())))
-            Log.i(TAG, "watch ${stats.drain()} outbox=${outbox.size} dropped=${outbox.dropped} playQueue=${playback.available}")
+            Log.i(TAG, "watch ${stats.drain()} outbox=${outbox.size} dropped=${outbox.dropped} playQueue=${playback.available} targetFrames=${jitter.targetFrames}")
             delay(PING_MS)
         }
     }
 
     private fun useWatchSpeaker() {
+        if (audioFocus == null) {
+            audioFocus =
+                AudioFocusRequest
+                    .Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(VOICE_ATTRIBUTES)
+                    .build()
+                    .also { audioManager.requestAudioFocus(it) }
+        }
         if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) previousMode = audioManager.mode
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         audioManager.availableCommunicationDevices
@@ -506,16 +734,49 @@ class PhoneVoiceLink private constructor(
     private fun restoreAudio() {
         runCatching { audioManager.clearCommunicationDevice() }
         audioManager.mode = previousMode
+        audioFocus?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
+        audioFocus = null
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        wakeLock =
+            powerManager
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "watchai:call")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire(WAKE_LOCK_TIMEOUT_MS)
+                }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { wl -> runCatching { if (wl.isHeld) wl.release() } }
+        wakeLock = null
     }
 
     companion object {
-        private const val PING_MS = 2_000L
+        private val VOICE_ATTRIBUTES: AudioAttributes =
+            AudioAttributes
+                .Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        private const val PING_MS = 5_000L
         private const val SEED = "buddy_seed"
         private const val TAG = "WatchLink"
         private const val MIC_SILENCE = 0.004f
-        private const val MIC_HANGOVER = 8 // 320 ms
-        private const val OUTBOX_FRAMES = 25 // 1 s of audio at most waiting for the link
-        private const val LEVEL_EVERY_MS = 100L
+        private const val MIC_HANGOVER = 10 // 400 ms
+        private const val OUTBOX_FRAMES = 40 // 1.6 s of audio at most waiting for the link
+        private const val SEND_BATCH_FRAMES = 3 // 120 ms (~980 bytes) per Bluetooth flush
+        private const val SEND_BATCH_MS = 110L
+        private const val HEAD_IDLE_MS = 100L
+        private const val HEAD_START_GRACE_MS = 400L
+        private const val MID_UTTERANCE_STALL_MS = 350L
+        private const val PLAY_MAX_QUEUE_SAMPLES = WatchLink.SAMPLE_RATE * 16 / 10 // 1.6 s
+        private const val PLAY_TRIM_MIN_SAMPLES = WatchLink.SAMPLE_RATE * 64 / 100 // 640 ms
+        private const val FADE_SAMPLES = 64 // 4 ms at 16 kHz
+        private const val THREAD_JOIN_MS = 1_500L
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1_000L
         private const val FRAME_MS = 40
         private const val EARLY_FRAMES = 200 // 8 s said before the phone picks up
         private const val ANSWER_TIMEOUT_MS = 20_000L

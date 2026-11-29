@@ -47,6 +47,7 @@ fun BuddySurface(
     fps: Int = 30,
     busyFps: Int = fps,
     ambient: Boolean = false,
+    levelProvider: (() -> Float)? = null,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -58,6 +59,7 @@ fun BuddySurface(
     input.reaction = reaction
     input.reactionId = reactionId
     input.level = level
+    input.levelProvider = levelProvider
     input.fps = if (still) 4 else fps
     input.busyFps = if (still) 4 else busyFps
     input.ambient = ambient
@@ -86,6 +88,8 @@ private class SurfaceInput {
     @Volatile var reactionId: Int = 0
 
     @Volatile var level: Float = 0f
+
+    @Volatile var levelProvider: (() -> Float)? = null
 
     @Volatile var fps: Int = 30
 
@@ -159,7 +163,8 @@ private class SurfaceRenderer(
             if (!(ambient && ambientShown)) {
                 val canvas = runCatching { holder.lockCanvas() }.getOrNull() ?: break
                 try {
-                    val frame = director.frame(scene, input.level, t, blend = !ambient)
+                    val liveLevel = input.levelProvider?.invoke() ?: input.level
+                    val frame = director.frame(scene, liveLevel, t, blend = !ambient)
                     draw.draw(density, direction, Canvas(canvas), size) {
                         drawRect(input.paper.takeUnless { ambient } ?: Color.Black)
                         if (ambient) drawAmbientBuddy(frame, paths) else drawBuddy(frame, inkOf(shownGenes), accentOf(shownGenes), input.paper, paths)
